@@ -30,12 +30,14 @@ in
       '';
       example = lib.literalExpression ''
         {
+          hold = [ "control" ];
           layer = {
             h = "left_arrow";
             j = "down_arrow";
             k = "up_arrow";
             l = "right_arrow";
           };
+          layer_unless_apps = [ "com.superlogical.rex" ];
           bindings = [
             {
               key = "v";

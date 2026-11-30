@@ -4,8 +4,8 @@ makes the caps lock key useful
 
 ## features
 
-- escape on tap, hyper (cmd+ctrl+opt+shift) on hold
-- a layer of remapped keys while caps lock is held, e.g. hjkl to arrows, keeping any other held modifiers (caps+shift+hjkl works for selection)
+- escape on tap, modifiers on hold: hyper (cmd+ctrl+opt+shift) by default, or any set you choose, e.g. control
+- a layer of remapped keys while caps lock is held, e.g. hjkl to arrows, keeping any other held modifiers (caps+shift+hjkl works for selection), with per-app exceptions
 - keybindings that run shell commands, with left/right-aware modifiers and per-app exceptions
 - caps lock led control from scripts with `kid led on|off|auto`
 - no drivers, no seized keyboard, no idle cpu use
@@ -69,6 +69,7 @@ services.kid = {
             k = "up_arrow";
             l = "right_arrow";
         };
+        layer_unless_apps = [ "com.superlogical.rex" ];
         bindings = [
             {
                 key = "v";
@@ -101,9 +102,11 @@ macos only applies new permissions to kid after a restart, so once both are gran
 this is handled by home-manager, but kid reads a json config from `~/.config/kid/config.json` by default, or from the path given with `kid daemon --config <path>`. the daemon reloads it on `SIGHUP`. options:
 
 - `tap_timeout_ms`: holding caps lock longer than this and releasing it without pressing anything sends nothing. defaults to `1000`
-- `layer`: keys remapped while caps lock is held. other held modifiers are kept, hyper isn't added
-- `bindings`: shell commands run with `/bin/sh -c` when a key is pressed with exactly the given modifiers
-  - `modifiers`: any of `hyper`, `command`, `option`, `control`, `shift`, or their `left_` and `right_` variants to only match one side
+- `hold`: modifiers sent while caps lock is held, with the same names as in `bindings`. plain names refer to the left key. defaults to `["hyper"]`
+- `layer`: keys remapped while caps lock is held. other held modifiers are kept, and the hold modifiers aren't added
+- `layer_unless_apps`: bundle identifiers of apps where the layer is off, so caps lock only sends the hold modifiers there too
+- `bindings`: shell commands run with `/bin/sh -c` when a key is pressed with exactly the given modifiers, counting both the physically held ones and the hold modifiers while caps lock is held
+  - `modifiers`: any of `command`, `option`, `control`, `shift`, or their `left_` and `right_` variants to only match one side. `hyper` is short for all four
   - `unless_apps`: bundle identifiers of apps where the binding is ignored and the key is passed through
 
 keys are named by their position on an ansi us keyboard:

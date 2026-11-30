@@ -34,13 +34,6 @@ bool key_from_name(const char *name, CGKeyCode *code) {
     return false;
 }
 
-const char *key_name(CGKeyCode code) {
-    for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
-        if (keys[i].code == code) return keys[i].name;
-    }
-    return "?";
-}
-
 CGEventFlags key_implicit_flags(CGKeyCode code) {
     switch (code) {
         case 123: case 124: case 125: case 126:

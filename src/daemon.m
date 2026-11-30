@@ -19,24 +19,10 @@ extern char **environ;
 
 typedef enum : uint8_t {
     key_passthrough,
-    key_hyper,
+    key_held,
     key_layer,
     key_swallowed,
 } key_state_t;
-
-static const CGEventFlags hyper_flags =
-    kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift |
-    NX_DEVICELCMDKEYMASK | NX_DEVICELCTLKEYMASK | NX_DEVICELALTKEYMASK | NX_DEVICELSHIFTKEYMASK;
-
-static const struct {
-    CGKeyCode code;
-    CGEventFlags flags;
-} hyper_keys[] = {
-    {56, kCGEventFlagMaskShift | NX_DEVICELSHIFTKEYMASK},
-    {59, kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK},
-    {58, kCGEventFlagMaskAlternate | NX_DEVICELALTKEYMASK},
-    {55, kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK},
-};
 
 static const double flash_interval_ms = 200;
 
@@ -55,7 +41,10 @@ static bool caps_down;
 static bool caps_used;
 static uint64_t caps_since;
 static CGEventRef caps_event;
-static bool hyper_held;
+static CGKeyCode held_keys[hold_max];
+static CGEventFlags held_key_flags[hold_max];
+static int held_count;
+static CGEventFlags held_flags;
 
 static uint64_t elapsed_ms(uint64_t since) {
     static mach_timebase_info_data_t timebase;
@@ -74,7 +63,13 @@ static void remap_caps_lock(void) {
     }
 }
 
-static modifiers_t modifiers_from(CGEventFlags flags, bool hyper) {
+static CGEventFlags hold_flags(void) {
+    CGEventFlags flags = 0;
+    for (int i = 0; i < config->hold_count; i++) flags |= config->hold_key_flags[i];
+    return flags;
+}
+
+static modifiers_t modifiers_from(CGEventFlags flags) {
     static const struct {
         int mod;
         CGEventFlags generic, left, right;
@@ -84,7 +79,7 @@ static modifiers_t modifiers_from(CGEventFlags flags, bool hyper) {
         {mod_control, kCGEventFlagMaskControl, NX_DEVICELCTLKEYMASK, NX_DEVICERCTLKEYMASK},
         {mod_shift, kCGEventFlagMaskShift, NX_DEVICELSHIFTKEYMASK, NX_DEVICERSHIFTKEYMASK},
     };
-    modifiers_t mods = {.hyper = hyper};
+    modifiers_t mods = {0};
     for (size_t i = 0; i < sizeof masks / sizeof *masks; i++) {
         mods.left[masks[i].mod] = flags & masks[i].left;
         mods.right[masks[i].mod] = flags & masks[i].right;
@@ -132,12 +127,13 @@ static kid_binding *find_binding(CGKeyCode code, modifiers_t mods) {
     return nil;
 }
 
-static CGEventRef remap(CGEventRef event, CGKeyCode target, bool down) {
+static CGEventRef remap(CGEventRef event, CGKeyCode target, bool down, CGEventFlags synthetic) {
     CGEventSourceRef source = CGEventCreateSourceFromEvent(event);
     CGEventRef out = CGEventCreateKeyboardEvent(source, target, down);
     if (source) CFRelease(source);
     if (!out) return event;
     CGEventFlags flags = CGEventGetFlags(event) & ~(kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskNumericPad);
+    if (synthetic) flags = (flags & ~synthetic) | ([keyboards held_modifiers] & synthetic);
     CGEventSetFlags(out, flags | key_implicit_flags(target));
     CGEventSetTimestamp(out, CGEventGetTimestamp(event));
     CGEventSetIntegerValueField(out, kCGKeyboardEventAutorepeat,
@@ -148,19 +144,23 @@ static CGEventRef remap(CGEventRef event, CGKeyCode target, bool down) {
 }
 
 // apps that track modifiers through flags changed events (like sdl) ignore the flags on key events, so
-// hyper also presses and releases the modifiers themselves. the system state includes these, so the
-// physically held ones are read from the keyboards instead
-static void set_hyper(CGEventTapProxy proxy, bool held) {
-    if (held == hyper_held) return;
-    hyper_held = held;
+// holding caps also presses and releases the modifiers themselves. the system state includes these,
+// so the physically held ones are read from the keyboards instead. the pressed keys are remembered so
+// a config reload in between still releases them
+static void set_held(CGEventTapProxy proxy, bool held) {
+    if (held == (held_count > 0)) return;
+    if (held) {
+        held_count = config->hold_count;
+        memcpy(held_keys, config->hold_keys, sizeof held_keys);
+        memcpy(held_key_flags, config->hold_key_flags, sizeof held_key_flags);
+    }
     CGEventFlags physical = [keyboards held_modifiers] |
                             (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskSecondaryFn);
-    CGEventFlags synthetic = held ? 0 : hyper_flags;
-    size_t count = sizeof hyper_keys / sizeof *hyper_keys;
-    for (size_t i = 0; i < count; i++) {
-        size_t k = held ? i : count - 1 - i;
-        synthetic = held ? synthetic | hyper_keys[k].flags : synthetic & ~hyper_keys[k].flags;
-        CGEventRef event = CGEventCreateKeyboardEvent(NULL, hyper_keys[k].code, held);
+    CGEventFlags synthetic = held ? 0 : held_flags;
+    for (int i = 0; i < held_count; i++) {
+        int k = held ? i : held_count - 1 - i;
+        synthetic = held ? synthetic | held_key_flags[k] : synthetic & ~held_key_flags[k];
+        CGEventRef event = CGEventCreateKeyboardEvent(NULL, held_keys[k], held);
         if (!event) continue;
         CGEventSetType(event, kCGEventFlagsChanged);
         CGEventSetFlags(event, physical | synthetic);
@@ -171,11 +171,13 @@ static void set_hyper(CGEventTapProxy proxy, bool held) {
         }
         CFRelease(event);
     }
+    held_flags = synthetic;
+    if (!held) held_count = 0;
 }
 
 static CGEventRef caps_released(CGEventTapProxy proxy, CGEventRef event) {
     caps_down = false;
-    set_hyper(proxy, false);
+    set_held(proxy, false);
     CGEventRef down = caps_event;
     caps_event = NULL;
     bool tapped = !caps_used && elapsed_ms(caps_since) <= config->tap_timeout_ms;
@@ -188,7 +190,7 @@ static CGEventRef caps_released(CGEventTapProxy proxy, CGEventRef event) {
 // instead of ever reenabling it
 static void stop(const char *reason) {
     if (tap) CGEventTapEnable(tap, false);
-    set_hyper(NULL, false);
+    set_held(NULL, false);
     fprintf(stderr, "kid: %s, exiting. run `kid restart` once it's fixed\n", reason);
     exit(1);
 }
@@ -201,7 +203,7 @@ static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     }
 
     if (type == kCGEventFlagsChanged) {
-        if (hyper_held) CGEventSetFlags(event, CGEventGetFlags(event) | hyper_flags);
+        if (held_flags) CGEventSetFlags(event, CGEventGetFlags(event) | held_flags);
         return event;
     }
     if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
@@ -223,21 +225,22 @@ static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     }
 
     key_state_t state = key_states[code];
+    CGEventFlags synthetic = held_flags;
     if (down && !repeat) {
         kid_binding *binding;
         if (caps_down) caps_used = true;
-        if (caps_down && config->layer[code] >= 0) {
+        if (caps_down && config->layer[code] >= 0 && ![config.layer_unless_apps containsObject:frontmost_app]) {
             state = key_layer;
             layer_targets[code] = config->layer[code];
-        } else if ((binding = find_binding(code, modifiers_from(CGEventGetFlags(event), caps_down)))) {
+        } else if ((binding = find_binding(code, modifiers_from(CGEventGetFlags(event) | (caps_down ? hold_flags() : 0))))) {
             state = key_swallowed;
             run(binding.command);
         } else {
-            state = caps_down ? key_hyper : key_passthrough;
+            state = caps_down ? key_held : key_passthrough;
         }
         key_states[code] = state;
-        if (state == key_hyper) set_hyper(proxy, true);
-        if (state == key_layer) set_hyper(proxy, false);
+        if (state == key_held) set_held(proxy, true);
+        if (state == key_layer) set_held(proxy, false);
     } else if (!down) {
         key_states[code] = key_passthrough;
     }
@@ -245,11 +248,11 @@ static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     switch (state) {
         case key_passthrough:
             return event;
-        case key_hyper:
-            CGEventSetFlags(event, CGEventGetFlags(event) | hyper_flags);
+        case key_held:
+            CGEventSetFlags(event, CGEventGetFlags(event) | held_flags);
             return event;
         case key_layer:
-            return remap(event, layer_targets[code], down);
+            return remap(event, layer_targets[code], down, synthetic);
         case key_swallowed:
             return NULL;
     }
